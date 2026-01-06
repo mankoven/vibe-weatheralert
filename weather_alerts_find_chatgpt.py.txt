@@ -1,0 +1,308 @@
+#!/usr/bin/env python3
+"""
+WeatherAPI Alerts Extractor
+- Reads rows from a CSV with columns: name, Lat, Long
+- Calls WeatherAPI forecast endpoint using q=lat,long
+- Extracts optional alerts at: response["alerts"]["alert"]
+- Writes incremental alerts to JSONL and consolidated output to JSON
+
+Usage:
+  python weather_alert_extractor.py --input input.csv --api-key YOUR_KEY
+"""
+
+import argparse
+import csv
+import json
+import logging
+import os
+import sys
+import time
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional, Tuple
+
+import requests
+
+
+DEFAULT_BASE_URL = "https://api.weatherapi.com/v1/forecast.json"
+
+
+def setup_logger(verbose: bool) -> None:
+    level = logging.DEBUG if verbose else logging.INFO
+    logging.basicConfig(
+        level=level,
+        format="%(asctime)s | %(levelname)s | %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+    )
+
+
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def safe_float(value: Any) -> Optional[float]:
+    try:
+        if value is None:
+            return None
+        v = str(value).strip()
+        if v == "":
+            return None
+        return float(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def validate_row(row: Dict[str, str], row_num: int) -> Tuple[Optional[str], Optional[float], Optional[float], Optional[str]]:
+    """
+    Returns (name, lat, lon, error_message).
+    """
+    name = (row.get("name") or "").strip()
+    lat = safe_float(row.get("Lat"))
+    lon = safe_float(row.get("Long"))
+
+    if not name:
+        return None, None, None, f"Row {row_num}: Missing 'name'."
+    if lat is None or lon is None:
+        return None, None, None, f"Row {row_num}: Invalid/missing Lat/Long (Lat={row.get('Lat')}, Long={row.get('Long')})."
+    if not (-90.0 <= lat <= 90.0) or not (-180.0 <= lon <= 180.0):
+        return None, None, None, f"Row {row_num}: Lat/Long out of range (Lat={lat}, Long={lon})."
+
+    return name, lat, lon, None
+
+
+def call_weatherapi(
+    session: requests.Session,
+    base_url: str,
+    api_key: str,
+    lat: float,
+    lon: float,
+    days: int,
+    timeout_s: float,
+    max_retries: int,
+    sleep_between_retries_s: float,
+) -> Dict[str, Any]:
+    """
+    Calls WeatherAPI forecast endpoint. Retries on transient errors (429, 5xx, timeouts).
+    Raises RuntimeError on permanent failure.
+    """
+    params = {
+        "key": api_key,
+        "q": f"{lat},{lon}",
+        "days": str(days),
+        # WeatherAPI uses alerts=yes to include alerts in response
+        "alerts": "yes",
+    }
+
+    last_err: Optional[str] = None
+
+    for attempt in range(1, max_retries + 1):
+        try:
+            resp = session.get(base_url, params=params, timeout=timeout_s)
+            status = resp.status_code
+
+            if status == 200:
+                try:
+                    return resp.json()
+                except json.JSONDecodeError as e:
+                    raise RuntimeError(f"JSON parse error: {e}") from e
+
+            # Retry on rate limit / server errors
+            if status in (429, 500, 502, 503, 504):
+                last_err = f"HTTP {status}: {resp.text[:300]}"
+                logging.warning("Transient API error (attempt %s/%s): %s", attempt, max_retries, last_err)
+                time.sleep(sleep_between_retries_s * attempt)  # basic backoff
+                continue
+
+            # Non-retryable errors (4xx other than 429)
+            raise RuntimeError(f"Non-retryable HTTP {status}: {resp.text[:500]}")
+
+        except (requests.Timeout, requests.ConnectionError) as e:
+            last_err = f"Network error: {e}"
+            logging.warning("Network error (attempt %s/%s): %s", attempt, max_retries, last_err)
+            time.sleep(sleep_between_retries_s * attempt)
+            continue
+
+    raise RuntimeError(f"WeatherAPI call failed after {max_retries} attempts. Last error: {last_err}")
+
+
+def extract_alerts(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """
+    Extracts alert list from WeatherAPI response:
+      payload["alerts"]["alert"]  (optional)
+
+    Returns list of alert dicts, or empty list.
+    """
+    alerts_obj = payload.get("alerts")
+    if not isinstance(alerts_obj, dict):
+        return []
+
+    alert_list = alerts_obj.get("alert")
+    if not alert_list:
+        return []
+    if isinstance(alert_list, list):
+        # ensure each element is a dict
+        return [a for a in alert_list if isinstance(a, dict)]
+    # sometimes APIs return a single object instead of list
+    if isinstance(alert_list, dict):
+        return [alert_list]
+    return []
+
+
+def append_jsonl(path: str, record: Dict[str, Any]) -> None:
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
+def write_json(path: str, data: Any) -> None:
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+
+
+def read_jsonl(path: str) -> List[Dict[str, Any]]:
+    out: List[Dict[str, Any]] = []
+    if not os.path.exists(path):
+        return out
+    with open(path, "r", encoding="utf-8") as f:
+        for line_num, line in enumerate(f, start=1):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+                if isinstance(obj, dict):
+                    out.append(obj)
+            except json.JSONDecodeError:
+                logging.warning("Skipping invalid JSONL line %s in %s", line_num, path)
+    return out
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Extract WeatherAPI alerts for locations in a CSV.")
+    parser.add_argument("--input", required=True, help="Input CSV file path (columns: name, Lat, Long).")
+    parser.add_argument("--output-json", default="alerts_all.json", help="Final consolidated JSON output path.")
+    parser.add_argument("--output-jsonl", default="alerts_raw.jsonl", help="Incremental JSONL output path.")
+    parser.add_argument("--failed-csv", default="failed_rows.csv", help="CSV to log failed rows.")
+    parser.add_argument("--api-key", default=os.getenv("WEATHERAPI_KEY"), help="WeatherAPI key (or set WEATHERAPI_KEY env var).")
+    parser.add_argument("--base-url", default=DEFAULT_BASE_URL, help="WeatherAPI forecast endpoint URL.")
+    parser.add_argument("--days", type=int, default=9, help="Forecast days to request.")
+    parser.add_argument("--timeout", type=float, default=15.0, help="HTTP timeout seconds.")
+    parser.add_argument("--max-retries", type=int, default=4, help="Max retries for transient API failures.")
+    parser.add_argument("--retry-sleep", type=float, default=1.0, help="Base seconds to sleep between retries (backoff).")
+    parser.add_argument("--per-request-sleep", type=float, default=0.4, help="Sleep between successful requests (rate limiting).")
+    parser.add_argument("--verbose", action="store_true", help="Enable debug logging.")
+
+    args = parser.parse_args()
+    setup_logger(args.verbose)
+
+    if not args.api_key:
+        logging.error("Missing WeatherAPI key. Provide --api-key or set WEATHERAPI_KEY environment variable.")
+        return 2
+
+    if not os.path.exists(args.input):
+        logging.error("Input CSV not found: %s", args.input)
+        return 2
+
+    # Ensure outputs start fresh (optional behavior).
+    # Comment these two lines if you want to append across runs.
+    if os.path.exists(args.output_jsonl):
+        os.remove(args.output_jsonl)
+    if os.path.exists(args.failed_csv):
+        os.remove(args.failed_csv)
+
+    processed = 0
+    total_alerts = 0
+    failures = 0
+
+    with requests.Session() as session:
+        with open(args.input, "r", encoding="utf-8-sig", newline="") as f_in:
+            reader = csv.DictReader(f_in)
+
+            required_cols = {"name", "Lat", "Long"}
+            if reader.fieldnames is None or not required_cols.issubset(set(reader.fieldnames)):
+                logging.error("CSV must contain headers: %s. Found: %s", required_cols, reader.fieldnames)
+                return 2
+
+            # Prepare failed rows logger
+            failed_writer = None
+            failed_file = None
+
+            for row_num, row in enumerate(reader, start=2):  # header is line 1
+                name, lat, lon, err = validate_row(row, row_num)
+                if err:
+                    failures += 1
+                    logging.warning(err)
+
+                    if failed_writer is None:
+                        failed_file = open(args.failed_csv, "w", newline="", encoding="utf-8")
+                        failed_writer = csv.writer(failed_file)
+                        failed_writer.writerow(["row_num", "name", "Lat", "Long", "error"])
+
+                    failed_writer.writerow([row_num, row.get("name"), row.get("Lat"), row.get("Long"), err])
+                    continue
+
+                assert name is not None and lat is not None and lon is not None
+
+                try:
+                    payload = call_weatherapi(
+                        session=session,
+                        base_url=args.base_url,
+                        api_key=args.api_key,
+                        lat=lat,
+                        lon=lon,
+                        days=args.days,
+                        timeout_s=args.timeout,
+                        max_retries=args.max_retries,
+                        sleep_between_retries_s=args.retry_sleep,
+                    )
+                except Exception as e:
+                    failures += 1
+                    msg = f"Row {row_num} ({name} @ {lat},{lon}) API call failed: {e}"
+                    logging.error(msg)
+
+                    if failed_writer is None:
+                        failed_file = open(args.failed_csv, "w", newline="", encoding="utf-8")
+                        failed_writer = csv.writer(failed_file)
+                        failed_writer.writerow(["row_num", "name", "Lat", "Long", "error"])
+
+                    failed_writer.writerow([row_num, name, lat, lon, str(e)])
+                    continue
+
+                alerts = extract_alerts(payload)
+
+                # If alerts present, write each alert as a normalized record
+                if alerts:
+                    for alert in alerts:
+                        record = {
+                            "location_name": name,
+                            "lat": lat,
+                            "long": lon,
+                            "api_timestamp_utc": utc_now_iso(),
+                            "alert": alert,  # keep raw alert object exactly
+                        }
+                        append_jsonl(args.output_jsonl, record)
+                        total_alerts += 1
+
+                processed += 1
+                if args.per_request_sleep > 0:
+                    time.sleep(args.per_request_sleep)
+
+            if failed_file is not None:
+                failed_file.close()
+
+    # Consolidate JSONL into final JSON list
+    consolidated = read_jsonl(args.output_jsonl)
+    write_json(args.output_json, consolidated)
+
+    logging.info("Done.")
+    logging.info("Processed rows: %s", processed)
+    logging.info("Failures: %s", failures)
+    logging.info("Total alerts captured: %s", total_alerts)
+    logging.info("Wrote JSONL: %s", args.output_jsonl)
+    logging.info("Wrote final JSON: %s", args.output_json)
+    if failures:
+        logging.info("Failed rows logged to: %s", args.failed_csv)
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
